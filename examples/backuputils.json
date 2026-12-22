@@ -1,0 +1,14 @@
+{
+  "categories": [
+    {
+      "name": "configs",
+      "files": [
+        "config/*",
+        "configfile.txt"
+      ],
+      "time": 24,
+      "limit": 3,
+      "mainThread": false
+    }
+  ]
+}
