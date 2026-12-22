@@ -3,14 +3,21 @@ package mod.custom_backup.utils;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonParseException;
+import com.google.gson.JsonObject;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.neoforge.event.server.ServerStartedEvent;
+import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 import net.neoforged.neoforge.event.server.ServerStoppedEvent;
-import net.neoforged.neoforge.event.server.ServerTickEvent;
+import net.neoforged.neoforge.event.tick.ServerTickEvent;
 import org.slf4j.Logger;
 
 import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.*;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -24,6 +31,7 @@ import java.util.zip.ZipOutputStream;
 public final class BackupManager {
     private static final Logger LOGGER = backuputilsmod.LOGGER;
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(5)).build();
     private static final Path CONFIG = Path.of("config", "backuputils.json");
     private static final Path STORAGE = Path.of("backupUtilsStorage");
     private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
@@ -33,7 +41,9 @@ public final class BackupManager {
     private static final Map<String, Long> NEXT_RUN = new HashMap<>();
     private static final Queue<Category> MAIN_THREAD_QUEUE = new ArrayDeque<>();
     private static final AtomicBoolean RUNNING = new AtomicBoolean(false);
+    private static final Map<ServerLevel, Boolean> ORIGINAL_NO_SAVE = new IdentityHashMap<>();
     private static volatile MinecraftServer server;
+    private static boolean savePausedForBackup = false;
 
     private BackupManager() {}
 
@@ -81,9 +91,12 @@ public final class BackupManager {
                     }
                 }
             }
-            // One main-thread category per tick, leaving the server free to tick/save between categories.
-            Category queued = MAIN_THREAD_QUEUE.poll();
-            if (queued != null) runSafely(current, queued);
+            // Pause world writes only while a mainThread=true category is being copied.
+            // ZIP creation itself always runs on the background worker.
+            if (!savePausedForBackup) {
+                Category queued = MAIN_THREAD_QUEUE.poll();
+                if (queued != null) startSavePausedBackup(current, queued);
+            }
         } catch (Exception e) {
             LOGGER.error("Backup scheduler error; will retry on a later tick.", e);
         } finally {
@@ -92,18 +105,76 @@ public final class BackupManager {
     }
 
     @SubscribeEvent
+    public static void onServerStopping(ServerStoppingEvent event) {
+        // Restore the original save flags before vanilla performs shutdown saves.
+        restoreWorldSaving();
+        savePausedForBackup = false;
+    }
+
+    @SubscribeEvent
     public static void onServerStopped(ServerStoppedEvent event) {
+        restoreWorldSaving();
         server = null;
+        savePausedForBackup = false;
         MAIN_THREAD_QUEUE.clear();
         NEXT_RUN.clear();
     }
 
-    private static void runSafely(MinecraftServer current, Category category) {
-        try {
-            createBackup(current, category);
-        } catch (Exception e) {
-            LOGGER.error("Backup category '{}' failed.", category.name, e);
+    private static void startSavePausedBackup(MinecraftServer current, Category category) {
+        savePausedForBackup = true;
+        ORIGINAL_NO_SAVE.clear();
+        for (ServerLevel level : current.getAllLevels()) {
+            ORIGINAL_NO_SAVE.put(level, level.noSave);
+            level.noSave = true;
         }
+        LOGGER.info("World saving paused for backup category '{}'; ZIP work is running in the background.", category.name);
+
+        WORKER.submit(() -> {
+            try {
+                createBackup(current, category);
+            } catch (Exception e) {
+                LOGGER.error("Backup category '{}' failed.", category.name, e);
+                sendWebhook(readWebhookUrlQuietly(), "backup of " + category.name + " failed");
+            } finally {
+                try {
+                    current.execute(() -> finishSavePausedBackup(current, category));
+                } catch (Exception e) {
+                    LOGGER.warn("Could not schedule world-save restoration after backup '{}'.", category.name, e);
+                }
+            }
+        });
+    }
+
+    private static void finishSavePausedBackup(MinecraftServer current, Category category) {
+        if (server != current) {
+            restoreWorldSaving();
+            savePausedForBackup = false;
+            return;
+        }
+
+        restoreWorldSaving();
+        savePausedForBackup = false;
+        LOGGER.info("World saving re-enabled after backup category '{}'.", category.name);
+
+        // If another save-paused backup is waiting, flush a save between the two jobs.
+        if (!MAIN_THREAD_QUEUE.isEmpty()) {
+            try {
+                current.saveEverything(true, true, true);
+            } catch (Exception e) {
+                LOGGER.error("Could not save the world between queued backup categories.", e);
+            }
+        }
+    }
+
+    private static void restoreWorldSaving() {
+        for (Map.Entry<ServerLevel, Boolean> entry : ORIGINAL_NO_SAVE.entrySet()) {
+            try {
+                entry.getKey().noSave = entry.getValue();
+            } catch (Exception e) {
+                LOGGER.warn("Could not restore a world's original save state.", e);
+            }
+        }
+        ORIGINAL_NO_SAVE.clear();
     }
 
     private static void createBackup(MinecraftServer current, Category category) throws IOException {
@@ -115,6 +186,7 @@ public final class BackupManager {
         List<Path> sources = resolveSources(root, category.files);
         if (sources.isEmpty()) {
             LOGGER.warn("Category '{}' matched no files; no archive created.", category.name);
+            sendWebhook(readWebhookUrlQuietly(), "backup of " + category.name + " failed");
             return;
         }
         try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(archive, StandardOpenOption.CREATE_NEW))) {
@@ -134,6 +206,49 @@ public final class BackupManager {
         }
         prune(storage, safeName, category.limit);
         LOGGER.info("Created backup {} ({} source matches).", archive.getFileName(), sources.size());
+        sendWebhook(readWebhookUrlQuietly(), "created backup of " + category.name);
+    }
+
+    private static void runSafely(MinecraftServer current, Category category) {
+        try {
+            createBackup(current, category);
+        } catch (Exception e) {
+            LOGGER.error("Backup category '{}' failed.", category.name, e);
+            sendWebhook(readWebhookUrlQuietly(), "backup of " + category.name + " failed");
+        }
+    }
+
+    private static String readWebhookUrlQuietly() {
+        try {
+            return readConfig().webhookUrl;
+        } catch (Exception e) {
+            LOGGER.warn("Could not read webhook URL from backup config.", e);
+            return null;
+        }
+    }
+
+    private static void sendWebhook(String webhookUrl, String message) {
+        if (webhookUrl == null || webhookUrl.isBlank()) return;
+        try {
+            URI uri = URI.create(webhookUrl.trim());
+            if (!"https".equalsIgnoreCase(uri.getScheme()) && !"http".equalsIgnoreCase(uri.getScheme())) {
+                LOGGER.warn("Backup webhook URL must use HTTP or HTTPS.");
+                return;
+            }
+            JsonObject payload = new JsonObject();
+            payload.addProperty("content", message);
+            HttpRequest request = HttpRequest.newBuilder(uri)
+                    .timeout(java.time.Duration.ofSeconds(10))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(payload)))
+                    .build();
+            HttpResponse<Void> response = HTTP.send(request, HttpResponse.BodyHandlers.discarding());
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                LOGGER.warn("Backup webhook returned HTTP {}.", response.statusCode());
+            }
+        } catch (Exception e) {
+            LOGGER.warn("Could not send backup status webhook: {}", e.getMessage());
+        }
     }
 
     private static List<Path> resolveSources(Path root, List<String> patterns) throws IOException {
@@ -210,11 +325,15 @@ public final class BackupManager {
         Category c = new Category();
         c.name = "configs"; c.files = List.of("config/*", "configfile.txt");
         c.time = 24; c.limit = 3; c.mainThread = false;
+        config.webhookUrl = "";
         config.categories = List.of(c);
         return config;
     }
 
-    private static final class BackupConfig { List<Category> categories = new ArrayList<>(); }
+    private static final class BackupConfig {
+        String webhookUrl = "";
+        List<Category> categories = new ArrayList<>();
+    }
     private static final class Category {
         String name;
         List<String> files = new ArrayList<>();
