@@ -6,6 +6,9 @@ import com.google.gson.JsonParseException;
 import com.google.gson.JsonObject;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.commands.Commands;
+import net.minecraft.network.chat.Component;
+import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.neoforge.event.server.ServerStartedEvent;
 import net.neoforged.neoforge.event.server.ServerStoppingEvent;
@@ -46,6 +49,39 @@ public final class BackupManager {
     private static boolean savePausedForBackup = false;
 
     private BackupManager() {}
+
+    @SubscribeEvent
+    public static void onRegisterCommands(RegisterCommandsEvent event) {
+        event.getDispatcher().register(Commands.literal("backuputils")
+                .requires(source -> source.hasPermission(2))
+                .then(Commands.literal("reload").executes(context -> {
+                    try {
+                        reloadConfiguration();
+                        context.getSource().sendSuccess(
+                                () -> Component.literal("BackupUtils configuration reloaded successfully."), true);
+                        return 1;
+                    } catch (Exception e) {
+                        LOGGER.error("Could not reload BackupUtils configuration.", e);
+                        context.getSource().sendFailure(Component.literal(
+                                "BackupUtils reload failed: " + e.getMessage()));
+                        return 0;
+                    }
+                })));
+    }
+
+    private static synchronized void reloadConfiguration() throws IOException {
+        BackupConfig config = readConfig();
+        long now = System.currentTimeMillis();
+        Map<String, Long> updated = new HashMap<>();
+        for (Category category : config.categories) {
+            validate(category);
+            updated.put(category.name, now + TimeUnit.HOURS.toMillis(category.time));
+        }
+        NEXT_RUN.clear();
+        NEXT_RUN.putAll(updated);
+        MAIN_THREAD_QUEUE.clear();
+        LOGGER.info("Reloaded {} backup categories from {}.", config.categories.size(), CONFIG);
+    }
 
     @SubscribeEvent
     public static void onServerStarted(ServerStartedEvent event) {
@@ -134,7 +170,7 @@ public final class BackupManager {
                 createBackup(current, category);
             } catch (Exception e) {
                 LOGGER.error("Backup category '{}' failed.", category.name, e);
-                sendWebhook(readWebhookUrlQuietly(), "backup of " + category.name + " failed");
+                sendWebhook(readWebhookUrlQuietly(), "Backup failed", "The backup for **" + category.name + "** could not be completed. Check the server log for details.", false);
             } finally {
                 try {
                     current.execute(() -> finishSavePausedBackup(current, category));
@@ -186,7 +222,7 @@ public final class BackupManager {
         List<Path> sources = resolveSources(root, category.files);
         if (sources.isEmpty()) {
             LOGGER.warn("Category '{}' matched no files; no archive created.", category.name);
-            sendWebhook(readWebhookUrlQuietly(), "backup of " + category.name + " failed");
+            sendWebhook(readWebhookUrlQuietly(), "Backup failed", "The backup for **" + category.name + "** could not be completed. Check the server log for details.", false);
             return;
         }
         try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(archive, StandardOpenOption.CREATE_NEW))) {
@@ -206,7 +242,7 @@ public final class BackupManager {
         }
         prune(storage, safeName, category.limit);
         LOGGER.info("Created backup {} ({} source matches).", archive.getFileName(), sources.size());
-        sendWebhook(readWebhookUrlQuietly(), "created backup of " + category.name);
+        sendWebhook(readWebhookUrlQuietly(), "Backup completed", "A backup for **" + category.name + "** was created successfully.\nArchive: `" + archive.getFileName() + "`\\nMatched sources: **" + sources.size() + "**", true);
     }
 
     private static void runSafely(MinecraftServer current, Category category) {
@@ -214,7 +250,7 @@ public final class BackupManager {
             createBackup(current, category);
         } catch (Exception e) {
             LOGGER.error("Backup category '{}' failed.", category.name, e);
-            sendWebhook(readWebhookUrlQuietly(), "backup of " + category.name + " failed");
+            sendWebhook(readWebhookUrlQuietly(), "Backup failed", "The backup for **" + category.name + "** could not be completed. Check the server log for details.", false);
         }
     }
 
@@ -227,7 +263,7 @@ public final class BackupManager {
         }
     }
 
-    private static void sendWebhook(String webhookUrl, String message) {
+    private static void sendWebhook(String webhookUrl, String title, String description, boolean success) {
         if (webhookUrl == null || webhookUrl.isBlank()) return;
         try {
             URI uri = URI.create(webhookUrl.trim());
@@ -235,8 +271,22 @@ public final class BackupManager {
                 LOGGER.warn("Backup webhook URL must use HTTP or HTTPS.");
                 return;
             }
+
+            JsonObject embed = new JsonObject();
+            embed.addProperty("title", (success ? "✓ " : "✕ ") + title);
+            embed.addProperty("description", description);
+            embed.addProperty("color", success ? 0x2ECC71 : 0xE74C3C);
+            embed.addProperty("timestamp", java.time.Instant.now().toString());
+
+            JsonObject footer = new JsonObject();
+            footer.addProperty("text", "BackupUtils • Minecraft server backups");
+            embed.add("footer", footer);
+
             JsonObject payload = new JsonObject();
-            payload.addProperty("content", message);
+            payload.addProperty("username", "BackupUtils");
+            payload.add("embeds", new com.google.gson.JsonArray());
+            payload.getAsJsonArray("embeds").add(embed);
+
             HttpRequest request = HttpRequest.newBuilder(uri)
                     .timeout(java.time.Duration.ofSeconds(10))
                     .header("Content-Type", "application/json")

@@ -14,6 +14,28 @@ tasks.named('wrapper', Wrapper).configure {
     distributionType = Wrapper.DistributionType.BIN
 }
 
+def versionFile = file("build-version.txt")
+
+def buildVersion = versionFile.exists()
+        ? versionFile.text.trim().toInteger()
+        : 1
+
+version = buildVersion.toString()
+
+base {
+    archivesName = 'BackupUtils'
+}
+
+tasks.register('incrementVersion') {
+    doLast {
+        versionFile.text = (buildVersion + 1).toString()
+    }
+}
+
+tasks.named('build') {
+    finalizedBy('incrementVersion')
+}
+
 version = mod_version
 group = mod_group_id
 
