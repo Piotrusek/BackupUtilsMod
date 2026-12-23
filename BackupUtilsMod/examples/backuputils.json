@@ -1,0 +1,18 @@
+{
+  "webhookUrl": "",
+  "pingRoleId": "",
+  "failuresBeforePing": 3,
+  "fileDropPercent": 20,
+  "categories": [
+    {
+      "name": "configs",
+      "files": [
+        "config/*",
+        "configfile.txt"
+      ],
+      "time": 24,
+      "limit": 3,
+      "mainThread": false
+    }
+  ]
+}

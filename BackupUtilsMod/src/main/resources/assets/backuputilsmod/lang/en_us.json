@@ -1,0 +1,13 @@
+{
+  "itemGroup.backuputilsmod": "Example Mod Tab",
+  "block.backuputilsmod.example_block": "Example Block",
+  "item.backuputilsmod.example_item": "Example Item",
+
+  "backuputilsmod.configuration.title": "backup_utils_mod Configs",
+  "backuputilsmod.configuration.section.backuputilsmod.common.toml": "backup_utils_mod Configs",
+  "backuputilsmod.configuration.section.backuputilsmod.common.toml.title": "backup_utils_mod Configs",
+  "backuputilsmod.configuration.items": "Item List",
+  "backuputilsmod.configuration.logDirtBlock": "Log Dirt Block",
+  "backuputilsmod.configuration.magicNumberIntroduction": "Magic Number Text",
+  "backuputilsmod.configuration.magicNumber": "Magic Number"
+}
