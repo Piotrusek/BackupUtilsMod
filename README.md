@@ -1,16 +1,19 @@
 # Backup Utils Mod
 
-NeoForge 1.21.1 server-side mod based on the supplied template.
+NeoForge 1.21.1 server-side mod designed to backup only important files without stopping the server. Usefull on pannels without backup options for separate files. 
 
 ## Build
 Use Java 21 and run `./gradlew build` (Windows: `gradlew.bat build`).
-The mod JAR is created in `build/libs/`.
 
 ## Configuration
 On first server start, the mod creates `config/backuputils.json`:
 
 ```json
 {
+  "webhookUrl": "https://discord.com/api/webhooks/<yourwebhook>",
+  "failuresBeforePing": 3,
+  "fileDropPercent": 5,
+  "pingRoleId": "12345",
   "categories": [
     {
       "name": "configs",
@@ -22,7 +25,10 @@ On first server start, the mod creates `config/backuputils.json`:
   ]
 }
 ```
-
+- `webhookUrl`: (optional) - discord webhook where notifications about the status are sent.
+- `failuresBeforePing`: if this amount of backups of the same category fail it will send a ping to the configured channel.
+- `fileDropPercent`: if the amount of files suddenly decreases by this amount it will send a ping to the configured channel.
+- `pingRoleId`: id of a role that gets pinged.
 - `files`: server-root-relative file/folder paths and glob patterns (`*`, `?`, `[]`).
 - A matched directory is added recursively.
 - `time`: interval in hours (minimum 1).
