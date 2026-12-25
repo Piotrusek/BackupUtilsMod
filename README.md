@@ -39,7 +39,7 @@ Each category gets its own archive. ZIP entries preserve paths relative to the s
 ## Commands (permission level 4)
 - `/backuputils reload`: reload the config.
 - `/backuputils trigger <name>`: back up one category now and restart its timer.
-- `/backuputils trigger <name> persistent`: the same, but the archive name ends in `-persistent` and it is never pruned or counted towards `limit`.
+- `/backuputils trigger <name> persistent`: the same, but the archive is never pruned or counted towards `limit`.
 
 ## Alerts
 - `webhookUrl`: Discord webhook that receives backup results.
