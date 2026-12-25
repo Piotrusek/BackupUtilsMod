@@ -333,7 +333,7 @@ public final class BackupManager {
         boolean ping = !state.pinged && config.failuresBeforePing > 0 && state.failures >= config.failuresBeforePing
                 && validRoleId(config.pingRoleId);
         boolean sent = sendWebhook(config.webhookUrl, "Backup failed", description, 0xE74C3C,
-                ping ? config.pingRoleId.trim() : null, false);
+                ping ? config.pingRoleId.trim() : null, true);
         if (ping && sent) state.pinged = true;
         writeAlertStates(stateFile, states);
     }
