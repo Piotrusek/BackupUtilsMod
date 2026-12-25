@@ -36,6 +36,11 @@ On first server start, the mod creates `config/backuputils.json`:
 Archives are written to `backupUtilsStorage/` as `backup-<name>-<yyyyMMdd-HHmmss>.zip`.
 Each category gets its own archive. ZIP entries preserve paths relative to the server root.
 
+## Commands (permission level 4)
+- `/backuputils reload`: reload the config.
+- `/backuputils trigger <name>`: back up one category now and restart its timer.
+- `/backuputils trigger <name> persistent`: the same, but the archive name ends in `-persistent` and it is never pruned or counted towards `limit`.
+
 ## Alerts
 - `webhookUrl`: Discord webhook that receives backup results.
 - `pingRoleId`: ID of the role to ping, as a quoted string. Empty disables pings.

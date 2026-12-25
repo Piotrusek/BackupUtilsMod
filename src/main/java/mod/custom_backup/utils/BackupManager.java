@@ -5,6 +5,9 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonObject;
 import com.google.gson.reflect.TypeToken;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.SharedSuggestionProvider;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.commands.Commands;
@@ -28,6 +31,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -45,7 +49,7 @@ public final class BackupManager {
         Thread t = new Thread(r, "BackupUtils-Worker"); t.setDaemon(true); return t;
     });
     private static final Map<String, Long> NEXT_RUN = new HashMap<>();
-    private static final Queue<Category> MAIN_THREAD_QUEUE = new ArrayDeque<>();
+    private static final Queue<Job> MAIN_THREAD_QUEUE = new ArrayDeque<>();
     private static final AtomicBoolean RUNNING = new AtomicBoolean(false);
     private static final Map<ServerLevel, Boolean> ORIGINAL_NO_SAVE = new IdentityHashMap<>();
     private static volatile MinecraftServer server;
@@ -56,7 +60,7 @@ public final class BackupManager {
     @SubscribeEvent
     public static void onRegisterCommands(RegisterCommandsEvent event) {
         event.getDispatcher().register(Commands.literal("backuputils")
-                .requires(source -> source.hasPermission(2))
+                .requires(source -> source.hasPermission(4))
                 .then(Commands.literal("reload").executes(context -> {
                     try {
                         reloadConfiguration();
@@ -69,7 +73,62 @@ public final class BackupManager {
                                 "BackupUtils reload failed: " + e.getMessage()));
                         return 0;
                     }
-                })));
+                }))
+                .then(Commands.literal("trigger")
+                        .then(Commands.argument("name", StringArgumentType.string())
+                                .suggests((context, builder) -> SharedSuggestionProvider.suggest(
+                                        categoryNames(), builder))
+                                .executes(context -> trigger(context.getSource(),
+                                        StringArgumentType.getString(context, "name"), false))
+                                .then(Commands.literal("persistent")
+                                        .executes(context -> trigger(context.getSource(),
+                                                StringArgumentType.getString(context, "name"), true))))));
+    }
+
+    /** Category names as they have to be typed: quoted when Brigadier cannot read them bare. */
+    private static List<String> categoryNames() {
+        return readConfigQuietly().categories.stream()
+                .map(c -> c.name)
+                .filter(name -> name != null && !name.isBlank())
+                .map(name -> name.matches("[0-9A-Za-z_.+-]+") ? name
+                        : "\"" + name.replace("\\", "\\\\").replace("\"", "\\\"") + "\"")
+                .toList();
+    }
+
+    private static int trigger(CommandSourceStack source, String name, boolean persistent) {
+        MinecraftServer current = server;
+        if (current == null) {
+            source.sendFailure(Component.literal("BackupUtils is disabled; check the server log."));
+            return 0;
+        }
+        try {
+            Category category = readConfig().categories.stream()
+                    .filter(c -> name.equals(c.name))
+                    .findFirst().orElse(null);
+            if (category == null) {
+                source.sendFailure(Component.literal("No backup category named '" + name + "'."));
+                return 0;
+            }
+            validate(category);
+            // A manual backup of either kind restarts the automatic timer.
+            NEXT_RUN.put(category.name, System.currentTimeMillis() + TimeUnit.HOURS.toMillis(category.time));
+            startJob(current, new Job(category, persistent));
+            source.sendSuccess(() -> Component.literal((persistent ? "Persistent backup" : "Backup")
+                    + " of '" + name + "' queued."), true);
+            return 1;
+        } catch (Exception e) {
+            LOGGER.error("Could not trigger backup category '{}'.", name, e);
+            source.sendFailure(Component.literal("BackupUtils trigger failed: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static void startJob(MinecraftServer current, Job job) {
+        if (job.category().mainThread) {
+            MAIN_THREAD_QUEUE.add(job);
+        } else {
+            WORKER.submit(() -> runSafely(current, job));
+        }
     }
 
     private static synchronized void reloadConfiguration() throws IOException {
@@ -123,17 +182,13 @@ public final class BackupManager {
                 long due = NEXT_RUN.getOrDefault(category.name, now + TimeUnit.HOURS.toMillis(category.time));
                 if (now >= due) {
                     NEXT_RUN.put(category.name, now + TimeUnit.HOURS.toMillis(category.time));
-                    if (category.mainThread) {
-                        MAIN_THREAD_QUEUE.add(category);
-                    } else {
-                        WORKER.submit(() -> runSafely(current, category));
-                    }
+                    startJob(current, new Job(category, false));
                 }
             }
             // Pause world writes only while a mainThread=true category is being copied.
             // ZIP creation itself always runs on the background worker.
             if (!savePausedForBackup) {
-                Category queued = MAIN_THREAD_QUEUE.poll();
+                Job queued = MAIN_THREAD_QUEUE.poll();
                 if (queued != null) startSavePausedBackup(current, queued);
             }
         } catch (Exception e) {
@@ -159,7 +214,8 @@ public final class BackupManager {
         NEXT_RUN.clear();
     }
 
-    private static void startSavePausedBackup(MinecraftServer current, Category category) {
+    private static void startSavePausedBackup(MinecraftServer current, Job job) {
+        Category category = job.category();
         savePausedForBackup = true;
         ORIGINAL_NO_SAVE.clear();
         for (ServerLevel level : current.getAllLevels()) {
@@ -170,7 +226,7 @@ public final class BackupManager {
 
         WORKER.submit(() -> {
             try {
-                runSafely(current, category);
+                runSafely(current, job);
             } finally {
                 try {
                     current.execute(() -> finishSavePausedBackup(current, category));
@@ -213,12 +269,17 @@ public final class BackupManager {
         ORIGINAL_NO_SAVE.clear();
     }
 
-    private static BackupResult createBackup(MinecraftServer current, Category category) throws IOException {
+    private static BackupResult createBackup(MinecraftServer current, Job job) throws IOException {
+        Category category = job.category();
         Path root = current.getServerDirectory().toAbsolutePath().normalize();
         Path storage = root.resolve(STORAGE).normalize();
         Files.createDirectories(storage);
         String safeName = category.name.replaceAll("[^A-Za-z0-9._-]", "_");
-        Path archive = storage.resolve("backup-" + safeName + "-" + LocalDateTime.now().format(DATE) + ".zip");
+        String stem = "backup-" + safeName + "-" + LocalDateTime.now().format(DATE);
+        String suffix = (job.persistent() ? "-persistent" : "") + ".zip";
+        Path archive = storage.resolve(stem + suffix);
+        // Never reuse a name: two backups of one category can start within the same second.
+        for (int n = 2; Files.exists(archive); n++) archive = storage.resolve(stem + "-" + n + suffix);
         List<Path> sources = resolveSources(root, category.files);
         if (sources.isEmpty()) {
             throw new IOException("Category matched no files; no archive created.");
@@ -246,10 +307,11 @@ public final class BackupManager {
     }
 
     // Only ever called on WORKER, so the alert state needs no locking.
-    private static void runSafely(MinecraftServer current, Category category) {
+    private static void runSafely(MinecraftServer current, Job job) {
+        Category category = job.category();
         BackupResult result;
         try {
-            result = createBackup(current, category);
+            result = createBackup(current, job);
         } catch (Exception e) {
             LOGGER.error("Backup category '{}' failed.", category.name, e);
             reportFailure(current, category);
@@ -433,11 +495,12 @@ public final class BackupManager {
     }
 
     private static void prune(Path storage, String safeName, int limit) throws IOException {
-        String prefix = "backup-" + safeName + "-";
+        // Automatic-style names only: skips persistent archives and categories whose names share a prefix.
+        Pattern rotating = Pattern.compile("backup-" + Pattern.quote(safeName) + "-\\d{8}-\\d{6}(-\\d+)?\\.zip");
         List<Path> archives;
         try (Stream<Path> files = Files.list(storage)) {
             archives = files.filter(Files::isRegularFile)
-                    .filter(p -> p.getFileName().toString().startsWith(prefix) && p.toString().endsWith(".zip"))
+                    .filter(p -> rotating.matcher(p.getFileName().toString()).matches())
                     .sorted(Comparator.comparingLong(BackupManager::modified).reversed()).toList();
         }
         for (int i = limit; i < archives.size(); i++) Files.deleteIfExists(archives.get(i));
@@ -496,5 +559,6 @@ public final class BackupManager {
         boolean pinged;
         Integer lastFileCount;
     }
+    private record Job(Category category, boolean persistent) {}
     private record BackupResult(String archive, int sources, int fileCount) {}
 }
