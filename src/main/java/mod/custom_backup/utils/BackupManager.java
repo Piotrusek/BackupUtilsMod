@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonObject;
+import com.google.gson.reflect.TypeToken;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.commands.Commands;
@@ -37,6 +38,8 @@ public final class BackupManager {
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(5)).build();
     private static final Path CONFIG = Path.of("config", "backuputils.json");
     private static final Path STORAGE = Path.of("backupUtilsStorage");
+    private static final Path ALERT_STATE = STORAGE.resolve("alert-state.json");
+    private static final int SUPPRESS_NOTIFICATIONS = 1 << 12; // Discord message flag for silent messages
     private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "BackupUtils-Worker"); t.setDaemon(true); return t;
@@ -167,10 +170,7 @@ public final class BackupManager {
 
         WORKER.submit(() -> {
             try {
-                createBackup(current, category);
-            } catch (Exception e) {
-                LOGGER.error("Backup category '{}' failed.", category.name, e);
-                sendWebhook(readWebhookUrlQuietly(), "Backup failed", "The backup for **" + category.name + "** could not be completed. Check the server log for details.", false);
+                runSafely(current, category);
             } finally {
                 try {
                     current.execute(() -> finishSavePausedBackup(current, category));
@@ -213,7 +213,7 @@ public final class BackupManager {
         ORIGINAL_NO_SAVE.clear();
     }
 
-    private static void createBackup(MinecraftServer current, Category category) throws IOException {
+    private static BackupResult createBackup(MinecraftServer current, Category category) throws IOException {
         Path root = current.getServerDirectory().toAbsolutePath().normalize();
         Path storage = root.resolve(STORAGE).normalize();
         Files.createDirectories(storage);
@@ -221,10 +221,9 @@ public final class BackupManager {
         Path archive = storage.resolve("backup-" + safeName + "-" + LocalDateTime.now().format(DATE) + ".zip");
         List<Path> sources = resolveSources(root, category.files);
         if (sources.isEmpty()) {
-            LOGGER.warn("Category '{}' matched no files; no archive created.", category.name);
-            sendWebhook(readWebhookUrlQuietly(), "Backup failed", "The backup for **" + category.name + "** could not be completed. Check the server log for details.", false);
-            return;
+            throw new IOException("Category matched no files; no archive created.");
         }
+        int fileCount;
         try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(archive, StandardOpenOption.CREATE_NEW))) {
             Set<Path> added = new HashSet<>();
             for (Path source : sources) {
@@ -236,46 +235,126 @@ public final class BackupManager {
                     addFile(root, source, zip, added);
                 }
             }
+            fileCount = added.size();
         } catch (Exception e) {
             Files.deleteIfExists(archive);
             throw e;
         }
         prune(storage, safeName, category.limit);
-        LOGGER.info("Created backup {} ({} source matches).", archive.getFileName(), sources.size());
-        sendWebhook(readWebhookUrlQuietly(), "Backup completed", "A backup for **" + category.name + "** was created successfully.\nArchive: `" + archive.getFileName() + "`\\nMatched sources: **" + sources.size() + "**", true);
+        LOGGER.info("Created backup {} ({} files).", archive.getFileName(), fileCount);
+        return new BackupResult(archive.getFileName().toString(), sources.size(), fileCount);
     }
 
+    // Only ever called on WORKER, so the alert state needs no locking.
     private static void runSafely(MinecraftServer current, Category category) {
+        BackupResult result;
         try {
-            createBackup(current, category);
+            result = createBackup(current, category);
         } catch (Exception e) {
             LOGGER.error("Backup category '{}' failed.", category.name, e);
-            sendWebhook(readWebhookUrlQuietly(), "Backup failed", "The backup for **" + category.name + "** could not be completed. Check the server log for details.", false);
+            reportFailure(current, category);
+            return;
         }
+        reportSuccess(current, category, result);
     }
 
-    private static String readWebhookUrlQuietly() {
+    private static void reportFailure(MinecraftServer current, Category category) {
+        BackupConfig config = readConfigQuietly();
+        Path stateFile = current.getServerDirectory().toAbsolutePath().resolve(ALERT_STATE);
+        Map<String, AlertState> states = readAlertStates(stateFile);
+        AlertState state = states.computeIfAbsent(category.name, name -> new AlertState());
+        state.failures++;
+
+        String description = "The backup for **" + category.name + "** could not be completed. Check the server log for details."
+                + "\nFailures in a row: **" + state.failures + "**";
+        // Ping once per failure streak. If delivery fails, try again on the next failure.
+        boolean ping = !state.pinged && config.failuresBeforePing > 0 && state.failures >= config.failuresBeforePing
+                && validRoleId(config.pingRoleId);
+        boolean sent = sendWebhook(config.webhookUrl, "Backup failed", description, 0xE74C3C,
+                ping ? config.pingRoleId.trim() : null, false);
+        if (ping && sent) state.pinged = true;
+        writeAlertStates(stateFile, states);
+    }
+
+    private static void reportSuccess(MinecraftServer current, Category category, BackupResult result) {
+        BackupConfig config = readConfigQuietly();
+        Path stateFile = current.getServerDirectory().toAbsolutePath().resolve(ALERT_STATE);
+        Map<String, AlertState> states = readAlertStates(stateFile);
+        AlertState state = states.computeIfAbsent(category.name, name -> new AlertState());
+        Integer previous = state.lastFileCount;
+        state.failures = 0;
+        state.pinged = false;
+        state.lastFileCount = result.fileCount();
+        writeAlertStates(stateFile, states);
+
+        double threshold = category.fileDropPercent != null ? category.fileDropPercent : config.fileDropPercent;
+        double drop = previous == null || previous <= 0 ? 0 : (previous - result.fileCount()) * 100.0 / previous;
+        boolean dropped = threshold > 0 && drop > 0 && drop >= threshold;
+
+        String description = "A backup for **" + category.name + "** was created successfully.\nArchive: `" + result.archive()
+                + "`\nMatched sources: **" + result.sources() + "**\nFiles: **" + result.fileCount() + "**";
+        if (dropped) {
+            description += String.format(Locale.ROOT, "\n\n**File count dropped by %.1f%%** (%d → %d).",
+                    drop, previous, result.fileCount());
+            LOGGER.warn("Category '{}' file count dropped from {} to {}.", category.name, previous, result.fileCount());
+        }
+        String roleId = dropped && validRoleId(config.pingRoleId) ? config.pingRoleId.trim() : null;
+        sendWebhook(config.webhookUrl, dropped ? "Backup completed with fewer files" : "Backup completed", description,
+                dropped ? 0xF1C40F : 0x2ECC71, roleId, dropped);
+    }
+
+    private static boolean validRoleId(String roleId) {
+        if (roleId == null || roleId.isBlank()) return false;
+        if (roleId.trim().matches("\\d{17,20}")) return true;
+        LOGGER.warn("pingRoleId '{}' is not a Discord role ID; no ping sent.", roleId);
+        return false;
+    }
+
+    private static Map<String, AlertState> readAlertStates(Path file) {
         try {
-            return readConfig().webhookUrl;
+            if (Files.exists(file)) {
+                Map<String, AlertState> states = GSON.fromJson(Files.readString(file),
+                        new TypeToken<HashMap<String, AlertState>>() {}.getType());
+                if (states != null) return states;
+            }
         } catch (Exception e) {
-            LOGGER.warn("Could not read webhook URL from backup config.", e);
-            return null;
+            LOGGER.warn("Could not read {}; alert history starts over.", file, e);
+        }
+        return new HashMap<>();
+    }
+
+    private static void writeAlertStates(Path file, Map<String, AlertState> states) {
+        try {
+            Files.createDirectories(file.getParent());
+            Files.writeString(file, GSON.toJson(states));
+        } catch (Exception e) {
+            LOGGER.warn("Could not save {}.", file, e);
         }
     }
 
-    private static void sendWebhook(String webhookUrl, String title, String description, boolean success) {
-        if (webhookUrl == null || webhookUrl.isBlank()) return;
+    private static BackupConfig readConfigQuietly() {
+        try {
+            return readConfig();
+        } catch (Exception e) {
+            LOGGER.warn("Could not read alert settings from backup config.", e);
+            return new BackupConfig();
+        }
+    }
+
+    private static boolean sendWebhook(String webhookUrl, String title, String description, int color,
+                                       String pingRoleId, boolean silent) {
+        if (webhookUrl == null || webhookUrl.isBlank()) return false;
         try {
             URI uri = URI.create(webhookUrl.trim());
             if (!"https".equalsIgnoreCase(uri.getScheme()) && !"http".equalsIgnoreCase(uri.getScheme())) {
                 LOGGER.warn("Backup webhook URL must use HTTP or HTTPS.");
-                return;
+                return false;
             }
 
             JsonObject embed = new JsonObject();
-            embed.addProperty("title", (success ? "✓ " : "✕ ") + title);
+            embed.addProperty("title", (color == 0xE74C3C ? "✕ " : color == 0xF1C40F ? "⚠ " : "✓ ") + title);
             embed.addProperty("description", description);
-            embed.addProperty("color", success ? 0x2ECC71 : 0xE74C3C);
+            embed.addProperty("color", color);
             embed.addProperty("timestamp", java.time.Instant.now().toString());
 
             JsonObject footer = new JsonObject();
@@ -287,6 +366,19 @@ public final class BackupManager {
             payload.add("embeds", new com.google.gson.JsonArray());
             payload.getAsJsonArray("embeds").add(embed);
 
+            // Mentions only notify from "content", not from inside an embed.
+            // allowed_mentions limits the message to the configured role.
+            JsonObject allowedMentions = new JsonObject();
+            allowedMentions.add("parse", new com.google.gson.JsonArray());
+            if (pingRoleId != null) {
+                payload.addProperty("content", "<@&" + pingRoleId + ">");
+                com.google.gson.JsonArray roles = new com.google.gson.JsonArray();
+                roles.add(pingRoleId);
+                allowedMentions.add("roles", roles);
+            }
+            payload.add("allowed_mentions", allowedMentions);
+            if (silent) payload.addProperty("flags", SUPPRESS_NOTIFICATIONS);
+
             HttpRequest request = HttpRequest.newBuilder(uri)
                     .timeout(java.time.Duration.ofSeconds(10))
                     .header("Content-Type", "application/json")
@@ -295,9 +387,12 @@ public final class BackupManager {
             HttpResponse<Void> response = HTTP.send(request, HttpResponse.BodyHandlers.discarding());
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 LOGGER.warn("Backup webhook returned HTTP {}.", response.statusCode());
+                return false;
             }
+            return true;
         } catch (Exception e) {
             LOGGER.warn("Could not send backup status webhook: {}", e.getMessage());
+            return false;
         }
     }
 
@@ -376,12 +471,16 @@ public final class BackupManager {
         c.name = "configs"; c.files = List.of("config/*", "configfile.txt");
         c.time = 24; c.limit = 3; c.mainThread = false;
         config.webhookUrl = "";
+        config.pingRoleId = "";
         config.categories = List.of(c);
         return config;
     }
 
     private static final class BackupConfig {
         String webhookUrl = "";
+        String pingRoleId = "";
+        int failuresBeforePing = 3;
+        double fileDropPercent = 20;
         List<Category> categories = new ArrayList<>();
     }
     private static final class Category {
@@ -390,5 +489,12 @@ public final class BackupManager {
         int time = 24;
         int limit = 3;
         boolean mainThread = false;
+        Double fileDropPercent; // optional override of the global value
     }
+    private static final class AlertState {
+        int failures;
+        boolean pinged;
+        Integer lastFileCount;
+    }
+    private record BackupResult(String archive, int sources, int fileCount) {}
 }

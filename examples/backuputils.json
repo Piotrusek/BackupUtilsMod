@@ -1,4 +1,8 @@
 {
+  "webhookUrl": "",
+  "pingRoleId": "",
+  "failuresBeforePing": 3,
+  "fileDropPercent": 20,
   "categories": [
     {
       "name": "configs",

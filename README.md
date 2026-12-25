@@ -1,19 +1,20 @@
 # Backup Utils Mod
 
-NeoForge 1.21.1 server-side mod designed to backup only important files without stopping the server. Usefull on pannels without backup options for separate files. 
+NeoForge 1.21.1 server-side mod based on the supplied template.
 
 ## Build
 Use Java 21 and run `./gradlew build` (Windows: `gradlew.bat build`).
+The mod JAR is created in `build/libs/`.
 
 ## Configuration
 On first server start, the mod creates `config/backuputils.json`:
 
 ```json
 {
-  "webhookUrl": "https://discord.com/api/webhooks/<yourwebhook>",
+  "webhookUrl": "",
+  "pingRoleId": "",
   "failuresBeforePing": 3,
-  "fileDropPercent": 5,
-  "pingRoleId": "12345",
+  "fileDropPercent": 20,
   "categories": [
     {
       "name": "configs",
@@ -25,10 +26,7 @@ On first server start, the mod creates `config/backuputils.json`:
   ]
 }
 ```
-- `webhookUrl`: (optional) - discord webhook where notifications about the status are sent.
-- `failuresBeforePing`: if this amount of backups of the same category fail it will send a ping to the configured channel.
-- `fileDropPercent`: if the amount of files suddenly decreases by this amount it will send a ping to the configured channel.
-- `pingRoleId`: id of a role that gets pinged.
+
 - `files`: server-root-relative file/folder paths and glob patterns (`*`, `?`, `[]`).
 - A matched directory is added recursively.
 - `time`: interval in hours (minimum 1).
@@ -37,6 +35,14 @@ On first server start, the mod creates `config/backuputils.json`:
 
 Archives are written to `backupUtilsStorage/` as `backup-<name>-<yyyyMMdd-HHmmss>.zip`.
 Each category gets its own archive. ZIP entries preserve paths relative to the server root.
+
+## Alerts
+- `webhookUrl`: Discord webhook that receives backup results.
+- `pingRoleId`: ID of the role to ping, as a quoted string. Empty disables pings.
+- `failuresBeforePing`: ping after this many failures in a row of one category (default 3, `0` disables). One ping per streak; a success resets it.
+- `fileDropPercent`: send a silent ping when a category holds at least this percentage fewer files than its previous successful backup (default 20, `0` disables). A category can override it with its own `fileDropPercent`.
+
+Failure counts and file counts are kept in `backupUtilsStorage/alert-state.json`.
 
 ## Important consistency note
 For Minecraft/NeoForge 1.21.1, `mainThread=true` toggles the per-dimension `noSave` flag while the ZIP is produced on the background worker. This prevents ordinary dimension/chunk saves during the backup; it does not stop server ticks. It also does not freeze arbitrary mod configuration writers or every possible player-data write. Use `mainThread=true` for world-save coordination, not as a guarantee that every external file is immutable. The mod restores each dimension's previous save state after completion and on server stop.
