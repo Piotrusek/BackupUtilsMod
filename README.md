@@ -1,6 +1,6 @@
 # Backup Utils Mod
 
-NeoForge 1.21.1 server-side mod based on the supplied template.
+NeoForge 1.21.1 server-side mod designed to backup specified files on custom intervals and settings. Usefull on server panels with poor backup capabilities
 
 ## Build
 Use Java 21 and run `./gradlew build` (Windows: `gradlew.bat build`).
