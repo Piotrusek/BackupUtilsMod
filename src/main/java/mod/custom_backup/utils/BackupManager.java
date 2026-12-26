@@ -464,13 +464,14 @@ public final class BackupManager {
         for (String raw : patterns) {
             if (raw == null || raw.isBlank()) continue;
             String normalized = raw.replace('\\', '/');
-            Path relative = Path.of(normalized).normalize();
-            if (relative.isAbsolute() || relative.startsWith("..")) {
+            // Check the text itself: Windows cannot turn a string containing * or ? into a Path.
+            if (normalized.startsWith("/") || normalized.matches("^[A-Za-z]:.*")
+                    || Arrays.asList(normalized.split("/")).contains("..")) {
                 LOGGER.warn("Ignoring unsafe backup path: {}", raw);
                 continue;
             }
             if (!normalized.contains("*") && !normalized.contains("?") && !normalized.contains("[")) {
-                Path candidate = root.resolve(relative).normalize();
+                Path candidate = root.resolve(normalized).normalize();
                 if (candidate.startsWith(root) && !candidate.startsWith(storage) && Files.exists(candidate)) found.add(candidate);
                 continue;
             }

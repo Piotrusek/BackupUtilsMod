@@ -1,6 +1,6 @@
 # Backup Utils Mod
 
-NeoForge 1.21.1 server-side mod Designer to backup only specified files. Usefull on systems without backup customization capabilities. Also allows for more customization of backups.
+NeoForge 1.21.1 server-side mod based on the supplied template.
 
 ## Build
 Use Java 21 and run `./gradlew build` (Windows: `gradlew.bat build`).
@@ -39,7 +39,7 @@ Each category gets its own archive. ZIP entries preserve paths relative to the s
 ## Commands (permission level 4)
 - `/backuputils reload`: reload the config.
 - `/backuputils trigger <name>`: back up one category now and restart its timer.
-- `/backuputils trigger <name> persistent`: the same, but the archive is never pruned or counted towards `limit`.
+- `/backuputils trigger <name> persistent`: the same, but the archive name ends in `-persistent` and it is never pruned or counted towards `limit`.
 
 ## Alerts
 - `webhookUrl`: Discord webhook that receives backup results.
