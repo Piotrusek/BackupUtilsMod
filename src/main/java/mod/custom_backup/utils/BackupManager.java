@@ -27,10 +27,13 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.*;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
@@ -48,7 +51,10 @@ public final class BackupManager {
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "BackupUtils-Worker"); t.setDaemon(true); return t;
     });
-    private static final Map<String, Long> NEXT_RUN = new HashMap<>();
+    private static final long CHECK_EVERY = TimeUnit.MINUTES.toMillis(1);
+    // When each category was last started, so a failing or still queued backup is not restarted every minute.
+    private static final Map<String, Long> LAST_ATTEMPT = new HashMap<>();
+    private static long nextCheck = 0;
     private static final Queue<Job> MAIN_THREAD_QUEUE = new ArrayDeque<>();
     private static final AtomicBoolean RUNNING = new AtomicBoolean(false);
     private static final Map<ServerLevel, Boolean> ORIGINAL_NO_SAVE = new IdentityHashMap<>();
@@ -111,7 +117,7 @@ public final class BackupManager {
             }
             validate(category);
             // A manual backup of either kind restarts the automatic timer.
-            NEXT_RUN.put(category.name, System.currentTimeMillis() + TimeUnit.HOURS.toMillis(category.time));
+            LAST_ATTEMPT.put(category.name, System.currentTimeMillis());
             startJob(current, new Job(category, persistent));
             source.sendSuccess(() -> Component.literal((persistent ? "Persistent backup" : "Backup")
                     + " of '" + name + "' queued."), true);
@@ -133,15 +139,8 @@ public final class BackupManager {
 
     private static synchronized void reloadConfiguration() throws IOException {
         BackupConfig config = readConfig();
-        long now = System.currentTimeMillis();
-        Map<String, Long> updated = new HashMap<>();
-        for (Category category : config.categories) {
-            validate(category);
-            updated.put(category.name, now + TimeUnit.HOURS.toMillis(category.time));
-        }
-        NEXT_RUN.clear();
-        NEXT_RUN.putAll(updated);
-        MAIN_THREAD_QUEUE.clear();
+        for (Category category : config.categories) validate(category);
+        nextCheck = 0; // apply the new settings on the next tick
         LOGGER.info("Reloaded {} backup categories from {}.", config.categories.size(), CONFIG);
     }
 
@@ -156,13 +155,10 @@ public final class BackupManager {
                 LOGGER.info("Created default {}", CONFIG);
             }
             BackupConfig config = readConfig();
-            NEXT_RUN.clear();
+            LAST_ATTEMPT.clear();
             MAIN_THREAD_QUEUE.clear();
-            long now = System.currentTimeMillis();
-            for (Category category : config.categories) {
-                validate(category);
-                NEXT_RUN.put(category.name, now + TimeUnit.HOURS.toMillis(category.time));
-            }
+            nextCheck = 0;
+            for (Category category : config.categories) validate(category);
             LOGGER.info("Loaded {} backup categories.", config.categories.size());
         } catch (Exception e) {
             LOGGER.error("Could not initialize Backup Utils. Backups are disabled.", e);
@@ -175,15 +171,10 @@ public final class BackupManager {
         MinecraftServer current = server;
         if (current == null || !RUNNING.compareAndSet(false, true)) return;
         try {
-            BackupConfig config = readConfig();
             long now = System.currentTimeMillis();
-            for (Category category : config.categories) {
-                validate(category);
-                long due = NEXT_RUN.getOrDefault(category.name, now + TimeUnit.HOURS.toMillis(category.time));
-                if (now >= due) {
-                    NEXT_RUN.put(category.name, now + TimeUnit.HOURS.toMillis(category.time));
-                    startJob(current, new Job(category, false));
-                }
+            if (now >= nextCheck) {
+                nextCheck = now + CHECK_EVERY;
+                startDueBackups(current, now);
             }
             // Pause world writes only while a mainThread=true category is being copied.
             // ZIP creation itself always runs on the background worker.
@@ -211,7 +202,44 @@ public final class BackupManager {
         server = null;
         savePausedForBackup = false;
         MAIN_THREAD_QUEUE.clear();
-        NEXT_RUN.clear();
+        LAST_ATTEMPT.clear();
+    }
+
+    private static void startDueBackups(MinecraftServer current, long now) throws IOException {
+        Path storage = current.getServerDirectory().toAbsolutePath().normalize().resolve(STORAGE);
+        for (Category category : readConfig().categories) {
+            validate(category);
+            long last = Math.max(lastBackupTime(storage, category), LAST_ATTEMPT.getOrDefault(category.name, 0L));
+            if (now - last >= TimeUnit.HOURS.toMillis(category.time)) {
+                LAST_ATTEMPT.put(category.name, now);
+                startJob(current, new Job(category, false));
+            }
+        }
+    }
+
+    /** Time of the newest archive, persistent ones included, taken from its file name; 0 if there is none. */
+    private static long lastBackupTime(Path storage, Category category) throws IOException {
+        Pattern name = Pattern.compile("backup-" + Pattern.quote(safeName(category))
+                + "-(\\d{8}-\\d{6})(?:-\\d+)?(?:-persistent)?\\.zip");
+        long newest = 0;
+        if (Files.notExists(storage)) return newest;
+        try (Stream<Path> files = Files.list(storage)) {
+            for (Path file : files.toList()) {
+                Matcher match = name.matcher(file.getFileName().toString());
+                if (!match.matches()) continue;
+                try {
+                    newest = Math.max(newest, LocalDateTime.parse(match.group(1), DATE)
+                            .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
+                } catch (DateTimeParseException e) {
+                    LOGGER.warn("Ignoring archive with an unreadable date: {}", file.getFileName());
+                }
+            }
+        }
+        return newest;
+    }
+
+    private static String safeName(Category category) {
+        return category.name.replaceAll("[^A-Za-z0-9._-]", "_");
     }
 
     private static void startSavePausedBackup(MinecraftServer current, Job job) {
@@ -274,7 +302,7 @@ public final class BackupManager {
         Path root = current.getServerDirectory().toAbsolutePath().normalize();
         Path storage = root.resolve(STORAGE).normalize();
         Files.createDirectories(storage);
-        String safeName = category.name.replaceAll("[^A-Za-z0-9._-]", "_");
+        String safeName = safeName(category);
         String stem = "backup-" + safeName + "-" + LocalDateTime.now().format(DATE);
         String suffix = (job.persistent() ? "-persistent" : "") + ".zip";
         Path archive = storage.resolve(stem + suffix);
@@ -285,7 +313,9 @@ public final class BackupManager {
             throw new IOException("Category matched no files; no archive created.");
         }
         int fileCount;
-        try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(archive, StandardOpenOption.CREATE_NEW))) {
+        // Built under a temporary name so a crash cannot leave a half-written zip that counts as a backup.
+        Path partial = storage.resolve(archive.getFileName() + ".tmp");
+        try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(partial))) {
             Set<Path> added = new HashSet<>();
             for (Path source : sources) {
                 if (Files.isDirectory(source)) {
@@ -298,9 +328,10 @@ public final class BackupManager {
             }
             fileCount = added.size();
         } catch (Exception e) {
-            Files.deleteIfExists(archive);
+            Files.deleteIfExists(partial);
             throw e;
         }
+        Files.move(partial, archive);
         prune(storage, safeName, category.limit);
         LOGGER.info("Created backup {} ({} files).", archive.getFileName(), fileCount);
         return new BackupResult(archive.getFileName().toString(), sources.size(), fileCount);
